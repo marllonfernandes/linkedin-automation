@@ -81,10 +81,11 @@ test("runCurationJob gera até MAX_DRAFTS_PER_RUN e ignora duplicados", async ()
   assert.equal(callbacks.length, 0);
 });
 
-test("runCurationJob envia callback no_content quando não há artigos novos", async () => {
+test("runCurationJob envia callback no_content e avisa no Telegram quando não há artigos novos", async () => {
   const a1 = makeArticle("Artigo 1", "https://example.com/1");
   const repo = new InMemoryRepo([a1.urlId]);
   const callbacks = [];
+  const messages = [];
 
   const config = loadConfig({
     MAX_DRAFTS_PER_RUN: "2",
@@ -97,7 +98,47 @@ test("runCurationJob envia callback no_content quando não há artigos novos", a
     rssReader: { fetchArticles: async () => [a1] },
     repo,
     generator: { generateDraft: async () => { throw new Error("não deve chamar"); } },
-    telegramClient: { sendDraftForApproval: async () => 1 },
+    telegramClient: {
+      sendDraftForApproval: async () => 1,
+      sendMessage: async (text) => {
+        messages.push(text);
+        return 2;
+      },
+    },
+    workflowsClient: {
+      sendCallback: async (url, payload) => callbacks.push({ url, payload }),
+    },
+  });
+
+  assert.equal(drafts.length, 0);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /exec-2/);
+  assert.match(messages[0], /nenhum artigo novo/);
+  assert.equal(callbacks.length, 1);
+  assert.equal(callbacks[0].payload.decision, "no_content");
+});
+
+test("runCurationJob envia callback no_content mesmo se o aviso no Telegram falhar", async () => {
+  const repo = new InMemoryRepo([]);
+  const callbacks = [];
+
+  const config = loadConfig({
+    MAX_DRAFTS_PER_RUN: "2",
+    RUN_ID: "exec-3",
+    CALLBACK_URL: "https://workflowexecutions.googleapis.com/callback/3",
+  });
+
+  const drafts = await runCurationJob({
+    config,
+    rssReader: { fetchArticles: async () => [] },
+    repo,
+    generator: { generateDraft: async () => { throw new Error("não deve chamar"); } },
+    telegramClient: {
+      sendDraftForApproval: async () => 1,
+      sendMessage: async () => {
+        throw new Error("Telegram indisponível");
+      },
+    },
     workflowsClient: {
       sendCallback: async (url, payload) => callbacks.push({ url, payload }),
     },

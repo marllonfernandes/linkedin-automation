@@ -106,6 +106,16 @@ export async function runCurationJob({
 
   if (createdDrafts.length === 0) {
     console.log("[Job] Nenhum artigo novo encontrado nesta execução.");
+    if (!config.dryRun && telegramClient?.sendMessage) {
+      try {
+        await telegramClient.sendMessage(
+          `ℹ️ Curadoria executada (run ${runId}): nenhum artigo novo encontrado nos ${config.rssFeeds.length} feed(s) RSS (${articles.length} artigo(s) coletado(s)).`,
+        );
+        console.log("[Job] Aviso de 'no_content' enviado ao Telegram.");
+      } catch (err) {
+        console.warn(`[Job] Falha ao enviar aviso de 'no_content' ao Telegram: ${err.message}`);
+      }
+    }
     if (config.callbackUrl && !config.dryRun && workflowsClient) {
       await workflowsClient.sendCallback(config.callbackUrl, {
         decision: "no_content",
