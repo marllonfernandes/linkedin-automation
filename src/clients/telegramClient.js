@@ -73,20 +73,12 @@ export class TelegramClient {
       }
     }
 
-    let text =
+    const text =
       `<b>Novo rascunho para o LinkedIn</b>\n` +
       `<b>Fonte:</b> ${escapeHtml(draft.article_source || "RSS")}\n` +
       `<b>Artigo:</b> ${escapeHtml(draft.article_title)}\n` +
       `<b>ID:</b> <code>${escapeHtml(draft.draft_id)}</code>\n\n` +
       `${escapeHtml(draft.content)}`;
-
-    if (approvalServiceUrl && draft.approval_token) {
-      const approveLink = `${approvalServiceUrl}/approve/${draft.draft_id}?action=approve&token=${draft.approval_token}`;
-      const rejectLink = `${approvalServiceUrl}/approve/${draft.draft_id}?action=reject&token=${draft.approval_token}`;
-      text +=
-        `\n\n<a href="${escapeHtml(approveLink)}">Link Aprovar</a> | ` +
-        `<a href="${escapeHtml(rejectLink)}">Link Rejeitar</a>`;
-    }
 
     const inlineKeyboard = hasImage
       ? [

@@ -93,6 +93,8 @@ export function createApp({
   let cachedWorkflows = workflowsClient;
   let cachedLinkedIn = linkedinClient;
   let activeLinkedinAccessToken = config.linkedinAccessToken;
+  let lastTokenRefreshMs = 0;
+  const TOKEN_REFRESH_TTL_MS = 60_000;
   const oauthClient = oidcVerifier ? null : new OAuth2Client();
 
   const getRepo = () => {
@@ -136,7 +138,27 @@ export function createApp({
     return cachedWorkflows;
   };
 
-  const getLinkedIn = () => {
+  const getLinkedIn = async () => {
+    if (cachedLinkedIn && linkedinClient) {
+      return cachedLinkedIn;
+    }
+    const secretManager = getSecretManager();
+    if (
+      secretManager?.isConfigured &&
+      typeof secretManager.accessSecretVersion === "function" &&
+      Date.now() - lastTokenRefreshMs > TOKEN_REFRESH_TTL_MS
+    ) {
+      try {
+        const latestToken = (await secretManager.accessSecretVersion("linkedin-access-token")).trim();
+        if (latestToken && latestToken !== activeLinkedinAccessToken) {
+          activeLinkedinAccessToken = latestToken;
+          cachedLinkedIn = null;
+        }
+        lastTokenRefreshMs = Date.now();
+      } catch (err) {
+        console.warn(`[Service] Falha ao sincronizar token do Secret Manager: ${err.message}`);
+      }
+    }
     if (!cachedLinkedIn) {
       cachedLinkedIn = new LinkedInClient({
         accessToken: activeLinkedinAccessToken,
@@ -190,6 +212,13 @@ export function createApp({
         });
       } catch (err) {
         console.error(`[Service] Falha ao disparar callback para ${draft.draft_id}:`, err);
+        try {
+          await getRepo().updateStatus(draft.draft_id, DraftStatus.PENDING, {
+            include_diagram: hasMedia,
+          });
+        } catch (revertErr) {
+          console.error(`[Service] Falha ao reverter status para pending (${draft.draft_id}):`, revertErr);
+        }
         return {
           statusCode: 502,
           body: { detail: "Falha ao notificar Cloud Workflows." },
@@ -226,6 +255,7 @@ export function createApp({
       if (expectedSecret) {
         const providedSecret = req.header("x-telegram-bot-api-secret-token");
         if (!providedSecret || !safeEqual(providedSecret, expectedSecret)) {
+          console.warn("[SecurityAudit] 401 /webhook/telegram: secret token inválido.");
           return res.status(401).json({ detail: "Secret token do webhook inválido." });
         }
       }
@@ -238,6 +268,7 @@ export function createApp({
       const message = callbackQuery.message || {};
       const chatId = String(message.chat?.id ?? "");
       if (config.telegramChatId && chatId !== String(config.telegramChatId)) {
+        console.warn(`[SecurityAudit] 403 /webhook/telegram: chat não autorizado (${chatId}).`);
         return res.status(403).json({ detail: "Chat não autorizado para aprovação." });
       }
 
@@ -296,42 +327,42 @@ export function createApp({
     }),
   );
 
-  app.get(
-    "/approve/:draftId",
-    publicRateLimiter,
-    asyncHandler(async (req, res) => {
-      const { draftId } = req.params;
-      if (!isValidDraftId(draftId)) {
-        return res.status(400).json({ detail: "draftId inválido." });
-      }
+  const handleApproveRequest = asyncHandler(async (req, res) => {
+    const { draftId } = req.params;
+    if (!isValidDraftId(draftId)) {
+      return res.status(400).json({ detail: "draftId inválido." });
+    }
 
-      const action = String(req.query.action || "");
-      const token = String(req.query.token || "");
+    const action = String(req.body?.action ?? req.query.action ?? "");
+    const token = String(req.body?.token ?? req.query.token ?? "");
 
-      if (!["approve", "approve_media", "approve_text", "reject"].includes(action)) {
-        return res.status(400).json({
-          detail: "Ação inválida. Use 'approve', 'approve_media', 'approve_text' ou 'reject'.",
-        });
-      }
+    if (!["approve", "approve_media", "approve_text", "reject"].includes(action)) {
+      return res.status(400).json({
+        detail: "Ação inválida. Use 'approve', 'approve_media', 'approve_text' ou 'reject'.",
+      });
+    }
 
-      const draft = await getRepo().getDraft(draftId);
-      if (!draft) {
-        return res.status(404).json({ detail: "Rascunho não encontrado." });
-      }
+    const draft = await getRepo().getDraft(draftId);
+    if (!draft) {
+      return res.status(404).json({ detail: "Rascunho não encontrado." });
+    }
 
-      if (!draft.approval_token || !safeEqual(token, draft.approval_token)) {
-        return res.status(403).json({ detail: "Token de aprovação inválido." });
-      }
+    if (!draft.approval_token || !safeEqual(token, draft.approval_token)) {
+      console.warn(`[SecurityAudit] 403 /approve/${draftId}: token de aprovação inválido.`);
+      return res.status(403).json({ detail: "Token de aprovação inválido." });
+    }
 
-      const createdAtMs = Date.parse(draft.created_at || "");
-      if (!Number.isNaN(createdAtMs) && Date.now() - createdAtMs > APPROVAL_LINK_TTL_MS) {
-        return res.status(410).json({ detail: "Link de aprovação expirado." });
-      }
+    const createdAtMs = Date.parse(draft.created_at || "");
+    if (!Number.isNaN(createdAtMs) && Date.now() - createdAtMs > APPROVAL_LINK_TTL_MS) {
+      return res.status(410).json({ detail: "Link de aprovação expirado." });
+    }
 
-      const result = await processDecision(draftId, action);
-      return res.status(result.statusCode).json(result.body);
-    }),
-  );
+    const result = await processDecision(draftId, action);
+    return res.status(result.statusCode).json(result.body);
+  });
+
+  app.post("/approve/:draftId", publicRateLimiter, handleApproveRequest);
+  app.get("/approve/:draftId", publicRateLimiter, handleApproveRequest);
 
   app.post(
     "/internal/publish",
@@ -357,9 +388,11 @@ export function createApp({
               ).getPayload();
 
           if (claims?.email !== config.workflowsServiceAccount) {
+            console.warn(`[SecurityAudit] 403 /internal/publish: service account não autorizada (${claims?.email || "unknown"}).`);
             return res.status(403).json({ detail: "Service account não autorizada." });
           }
         } catch {
+          console.warn("[SecurityAudit] 401 /internal/publish: token OIDC inválido.");
           return res.status(401).json({ detail: "Token OIDC inválido." });
         }
       }
@@ -437,7 +470,8 @@ export function createApp({
             }
           }
 
-          postUrn = await getLinkedIn().publishPost(draft.content, {
+          const linkedIn = await getLinkedIn();
+          postUrn = await linkedIn.publishPost(draft.content, {
             imageBuffer,
             imageMimeType,
             imageUrl: shouldAttachImage && !imageBuffer ? draft.diagram_image_url || "" : "",
@@ -585,6 +619,7 @@ export function createApp({
 
       await secretManager.addSecretVersion("linkedin-access-token", newAccessToken);
       activeLinkedinAccessToken = newAccessToken;
+      lastTokenRefreshMs = Date.now();
       cachedLinkedIn = null;
 
       const telegram = getTelegram();

@@ -10,6 +10,61 @@ export const DraftStatus = Object.freeze({
 });
 
 /**
+ * Valida URL externa contra SSRF (bloqueia loopback, link-local, metadata cloud e IPs privados RFC1918).
+ */
+export function isSafeExternalHttpUrl(rawUrl, { allowHttp = false } = {}) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || "").trim());
+  } catch {
+    return false;
+  }
+
+  const allowedProtocols = allowHttp ? ["http:", "https:"] : ["https:"];
+  if (!allowedProtocols.includes(parsed.protocol)) {
+    return false;
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host === "0.0.0.0" ||
+    host === "::1" ||
+    host === "::" ||
+    host === "metadata.google.internal" ||
+    host.endsWith(".internal") ||
+    host.endsWith(".local")
+  ) {
+    return false;
+  }
+
+  // Bloqueia endereços IPv4 privados, loopback e link-local
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return false;
+    }
+  }
+
+  // Bloqueia prefixos IPv6 loopback/link-local/unique-local
+  if (host.includes(":") && (host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd"))) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
  * Normaliza URL removendo fragmentos e barras finais para dedupe consistente.
  */
 export function normalizeUrl(rawUrl) {

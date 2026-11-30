@@ -1,3 +1,5 @@
+import { isSafeExternalHttpUrl } from "../models.js";
+
 const URL_SPLIT_RE = /(https?:\/\/[^\s]+)/g;
 const LITTLE_TEXT_RESERVED_RE = /[\\|{}[\]()<>*_~]/g;
 
@@ -102,7 +104,11 @@ export class LinkedInClient {
    * Baixa uma imagem por URL e faz upload via LinkedIn Images API.
    */
   async uploadImageFromUrl(imageUrl) {
+    if (!isSafeExternalHttpUrl(imageUrl, { allowHttp: false })) {
+      throw new Error("URL de imagem inválida ou não permitida.");
+    }
     const imgResponse = await this.fetchImpl(imageUrl, {
+      redirect: "error",
       signal: AbortSignal.timeout(this.timeoutMs),
     });
     if (!imgResponse.ok) {

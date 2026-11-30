@@ -69,6 +69,8 @@ test("GeminiDraftGenerator gera rascunho formatado e infográfico PNG via Gemini
   const infographic = await generator.generateInfographic(draft.infographic_brief);
 
   assert.equal(calls[0].model, "gemini-3-flash-preview");
+  assert.match(calls[0].contents, /<article_data>[\s\S]*<\/article_data>/);
+  assert.match(calls[0].config.systemInstruction, /<article_data>/);
   assert.equal(calls[1].model, "gemini-3-pro-image-preview");
   assert.equal(draft.needs_diagram, true);
   assert.match(rendered, /▸ Zero compute ocioso/);

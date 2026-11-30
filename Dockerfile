@@ -5,9 +5,9 @@ ENV NODE_ENV=production \
 
 WORKDIR /app
 
-# Instala somente dependências de produção (camada cacheável)
-COPY package.json package-lock.json* ./
-RUN npm install --omit=dev && npm cache clean --force
+# Instala somente dependências de produção de forma determinística via lockfile
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm cache clean --force
 
 COPY src ./src
 

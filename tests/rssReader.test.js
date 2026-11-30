@@ -45,3 +45,25 @@ test("RSSReader faz parse, limpa HTML, ignora feed com erro e deduplica URLs", a
   assert.equal(articles[0].source, "Cloud Architecture Blog");
   assert.equal(articles[1].title, "LLM Observability in Production");
 });
+
+test("RSSReader bloqueia URLs internas/privadas contra SSRF", async () => {
+  let called = false;
+  const reader = new RSSReader({
+    fetchImpl: async () => {
+      called = true;
+      return new Response(SAMPLE_RSS, { status: 200 });
+    },
+  });
+
+  const articles = await reader.fetchArticles([
+    "http://169.254.169.254/latest/meta-data/",
+    "http://10.0.0.1/feed.xml",
+    "http://192.168.1.10/feed.xml",
+    "http://[::1]/feed.xml",
+    "http://metadata.google.internal/computeMetadata/v1/",
+    "ftp://example.com/feed.xml",
+  ]);
+
+  assert.equal(called, false);
+  assert.equal(articles.length, 0);
+});

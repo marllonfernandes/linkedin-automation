@@ -51,6 +51,34 @@ export class SecretManagerClient {
     return response.json();
   }
 
+  async accessSecretVersion(secretName, version = "latest") {
+    if (!this.projectId) {
+      throw new Error("GCP_PROJECT_ID não configurado para SecretManagerClient.");
+    }
+    if (!VALID_SECRET_NAME_RE.test(String(secretName || ""))) {
+      throw new Error("Nome de segredo inválido.");
+    }
+    const token = await this._getAccessToken();
+    const url = `https://secretmanager.googleapis.com/v1/projects/${encodeURIComponent(this.projectId)}/secrets/${encodeURIComponent(secretName)}/versions/${encodeURIComponent(version)}:access`;
+
+    const response = await this.fetchImpl(url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(`Secret Manager access falhou (${response.status}): ${errText}`);
+    }
+    const data = await response.json();
+    const b64 = data?.payload?.data;
+    if (!b64) {
+      throw new Error("Payload vazio retornado pelo Secret Manager.");
+    }
+    return Buffer.from(b64, "base64").toString("utf-8");
+  }
+
   async addSecretVersion(secretName, secretValue) {
     if (!this.projectId) {
       throw new Error("GCP_PROJECT_ID não configurado para SecretManagerClient.");
