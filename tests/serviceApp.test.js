@@ -451,3 +451,37 @@ test("GET /auth/linkedin/start e /callback renovam token no Secret Manager e blo
     assert.equal(replayRes.status, 403);
   });
 });
+
+test("múltiplas falhas de autenticação disparam alerta único no Telegram (com cooldown)", async () => {
+  const alerts = [];
+  const app = createApp({
+    config: loadConfig({
+      TELEGRAM_CHAT_ID: "999",
+      TELEGRAM_WEBHOOK_SECRET: "expected-secret",
+    }),
+    repo: new FakeRepo(),
+    telegramClient: {
+      sendMessage: async (text) => {
+        alerts.push(text);
+        return 1;
+      },
+    },
+  });
+
+  await withServer(app, async (baseUrl) => {
+    for (let i = 0; i < 6; i += 1) {
+      const res = await fetch(`${baseUrl}/webhook/telegram`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Telegram-Bot-Api-Secret-Token": "wrong",
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(res.status, 401);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(alerts.length, 1);
+    assert.match(alerts[0], /Alerta de Segurança/);
+  });
+});

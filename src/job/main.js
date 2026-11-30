@@ -164,8 +164,21 @@ export async function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch((err) => {
+  main().catch(async (err) => {
     console.error("[Job] Falha fatal:", err);
+    try {
+      const cfg = loadConfig();
+      if (!cfg.dryRun && cfg.telegramBotToken && cfg.telegramChatId) {
+        const tg = new TelegramClient({
+          botToken: cfg.telegramBotToken,
+          chatId: cfg.telegramChatId,
+          timeoutMs: 5000,
+        });
+        await tg.sendMessage(`🚨 Falha fatal no Cloud Run Job de curadoria: ${String(err?.message || err).slice(0, 200)}`);
+      }
+    } catch (notifyErr) {
+      console.warn("[Job] Falha ao notificar erro fatal no Telegram:", notifyErr.message);
+    }
     process.exit(1);
   });
 }

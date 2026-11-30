@@ -50,6 +50,53 @@ function isValidDraftId(value) {
   return VALID_DRAFT_ID_RE.test(String(value || ""));
 }
 
+function createSecurityNotifier({
+  getTelegram,
+  config,
+  threshold = 5,
+  windowMs = 5 * 60_000,
+  cooldownMs = 15 * 60_000,
+} = {}) {
+  let windowStart = Date.now();
+  let failureCount = 0;
+  let lastAuthAlertAt = 0;
+  let lastErrorAlertAt = 0;
+
+  const sendAlert = (text) => {
+    const telegram = getTelegram();
+    if (!telegram || !config.telegramChatId || config.dryRun || typeof telegram.sendMessage !== "function") {
+      return;
+    }
+    Promise.resolve(telegram.sendMessage(text)).catch((err) => {
+      console.warn("[SecurityAudit] Falha ao enviar alerta no Telegram:", err.message);
+    });
+  };
+
+  return {
+    recordAuthFailure(route, reason) {
+      const now = Date.now();
+      if (now - windowStart > windowMs) {
+        windowStart = now;
+        failureCount = 0;
+      }
+      failureCount += 1;
+      if (failureCount >= threshold && now - lastAuthAlertAt > cooldownMs) {
+        lastAuthAlertAt = now;
+        sendAlert(
+          `🚨 Alerta de Segurança: ${failureCount} falhas de autenticação em ${Math.round(windowMs / 60_000)} min (última em ${route}: ${reason}).`,
+        );
+      }
+    },
+    notifyInternalError(err) {
+      const now = Date.now();
+      if (now - lastErrorAlertAt > cooldownMs) {
+        lastErrorAlertAt = now;
+        sendAlert(`🚨 Erro interno no serviço de aprovação: ${String(err?.message || "Erro desconhecido").slice(0, 200)}`);
+      }
+    },
+  };
+}
+
 function asyncHandler(fn) {
   return (req, res, next) => {
     Promise.resolve(fn(req, res, next)).catch(next);
@@ -169,6 +216,8 @@ export function createApp({
     return cachedLinkedIn;
   };
 
+  const securityNotifier = createSecurityNotifier({ getTelegram, config });
+
   async function processDecision(draftId, action) {
     const draft = await getRepo().getDraft(draftId);
     if (!draft) {
@@ -256,6 +305,7 @@ export function createApp({
         const providedSecret = req.header("x-telegram-bot-api-secret-token");
         if (!providedSecret || !safeEqual(providedSecret, expectedSecret)) {
           console.warn("[SecurityAudit] 401 /webhook/telegram: secret token inválido.");
+          securityNotifier.recordAuthFailure("/webhook/telegram", "secret inválido");
           return res.status(401).json({ detail: "Secret token do webhook inválido." });
         }
       }
@@ -269,6 +319,7 @@ export function createApp({
       const chatId = String(message.chat?.id ?? "");
       if (config.telegramChatId && chatId !== String(config.telegramChatId)) {
         console.warn(`[SecurityAudit] 403 /webhook/telegram: chat não autorizado (${chatId}).`);
+        securityNotifier.recordAuthFailure("/webhook/telegram", "chat não autorizado");
         return res.status(403).json({ detail: "Chat não autorizado para aprovação." });
       }
 
@@ -349,6 +400,7 @@ export function createApp({
 
     if (!draft.approval_token || !safeEqual(token, draft.approval_token)) {
       console.warn(`[SecurityAudit] 403 /approve/${draftId}: token de aprovação inválido.`);
+      securityNotifier.recordAuthFailure(`/approve/${draftId}`, "token inválido");
       return res.status(403).json({ detail: "Token de aprovação inválido." });
     }
 
@@ -389,10 +441,12 @@ export function createApp({
 
           if (claims?.email !== config.workflowsServiceAccount) {
             console.warn(`[SecurityAudit] 403 /internal/publish: service account não autorizada (${claims?.email || "unknown"}).`);
+            securityNotifier.recordAuthFailure("/internal/publish", "SA não autorizada");
             return res.status(403).json({ detail: "Service account não autorizada." });
           }
         } catch {
           console.warn("[SecurityAudit] 401 /internal/publish: token OIDC inválido.");
+          securityNotifier.recordAuthFailure("/internal/publish", "OIDC inválido");
           return res.status(401).json({ detail: "Token OIDC inválido." });
         }
       }
@@ -644,6 +698,7 @@ export function createApp({
   // Tratamento global de erros sem expor stack traces
   app.use((err, _req, res, _next) => {
     console.error("[Service] Erro interno não tratado:", err);
+    securityNotifier.notifyInternalError(err);
     res.status(500).json({ detail: "Erro interno do servidor." });
   });
 
