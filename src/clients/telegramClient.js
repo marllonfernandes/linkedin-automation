@@ -73,8 +73,12 @@ export class TelegramClient {
       }
     }
 
+    const header = draft.requeued_at
+      ? "<b>Rascunho da fila para o LinkedIn</b>\n"
+      : "<b>Novo rascunho para o LinkedIn</b>\n";
+
     const text =
-      `<b>Novo rascunho para o LinkedIn</b>\n` +
+      header +
       `<b>Fonte:</b> ${escapeHtml(draft.article_source || "RSS")}\n` +
       `<b>Artigo:</b> ${escapeHtml(draft.article_title)}\n` +
       `<b>ID:</b> <code>${escapeHtml(draft.draft_id)}</code>\n\n` +
@@ -86,13 +90,17 @@ export class TelegramClient {
             { text: "✅ Publicar com imagem", callback_data: `approve_media:${draft.draft_id}` },
             { text: "📝 Publicar só texto", callback_data: `approve_text:${draft.draft_id}` },
           ],
-          [{ text: "❌ Rejeitar", callback_data: `reject:${draft.draft_id}` }],
+          [
+            { text: "⏳ Guardar p/ depois", callback_data: `save:${draft.draft_id}` },
+            { text: "❌ Rejeitar", callback_data: `reject:${draft.draft_id}` },
+          ],
         ]
       : [
           [
             { text: "✅ Aprovar e Publicar", callback_data: `approve:${draft.draft_id}` },
-            { text: "❌ Rejeitar", callback_data: `reject:${draft.draft_id}` },
+            { text: "⏳ Guardar p/ depois", callback_data: `save:${draft.draft_id}` },
           ],
+          [{ text: "❌ Rejeitar", callback_data: `reject:${draft.draft_id}` }],
         ];
 
     const data = await this._post("sendMessage", {

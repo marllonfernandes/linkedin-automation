@@ -218,6 +218,137 @@ export function createApp({
 
   const securityNotifier = createSecurityNotifier({ getTelegram, config });
 
+  async function publishDraftById(draftId) {
+    let draft;
+    if (typeof getRepo().claimForPublish === "function") {
+      const claim = await getRepo().claimForPublish(draftId);
+      if (claim.state === "not_found") {
+        return { statusCode: 404, body: { detail: "Rascunho não encontrado." } };
+      }
+      if (claim.state === "already_published") {
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            draft_id: claim.draft.draft_id,
+            status: DraftStatus.PUBLISHED,
+            linkedin_post_urn: claim.draft.linkedin_post_urn,
+            already_published: true,
+          },
+        };
+      }
+      if (claim.state === "conflict") {
+        return {
+          statusCode: 409,
+          body: {
+            detail: `Publicação bloqueada: rascunho está em status '${claim.draft.status}', esperado 'approved'.`,
+          },
+        };
+      }
+      draft = claim.draft;
+    } else {
+      draft = await getRepo().getDraft(draftId);
+      if (!draft) {
+        return { statusCode: 404, body: { detail: "Rascunho não encontrado." } };
+      }
+      if (draft.status === DraftStatus.PUBLISHED) {
+        return {
+          statusCode: 200,
+          body: {
+            ok: true,
+            draft_id: draft.draft_id,
+            status: DraftStatus.PUBLISHED,
+            linkedin_post_urn: draft.linkedin_post_urn,
+            already_published: true,
+          },
+        };
+      }
+      if (draft.status !== DraftStatus.APPROVED) {
+        return {
+          statusCode: 409,
+          body: {
+            detail: `Publicação bloqueada: rascunho está em status '${draft.status}', esperado 'approved'.`,
+          },
+        };
+      }
+    }
+
+    let postUrn;
+    if (config.dryRun) {
+      postUrn = `urn:li:share:dry-run-${draft.draft_id}`;
+    } else {
+      try {
+        let imageBuffer = null;
+        let imageMimeType = draft.diagram_mime_type || "image/png";
+        const shouldAttachImage = draft.include_diagram !== false;
+
+        if (
+          shouldAttachImage &&
+          draft.diagram_gcs_object &&
+          VALID_GCS_OBJECT_RE.test(draft.diagram_gcs_object) &&
+          getStorage()
+        ) {
+          try {
+            const downloaded = await getStorage().downloadObject(draft.diagram_gcs_object);
+            imageBuffer = downloaded.buffer;
+            imageMimeType = downloaded.contentType || imageMimeType;
+          } catch (gcsErr) {
+            console.warn(
+              `[Service] Falha ao baixar infográfico do GCS (${draft.diagram_gcs_object}): ${gcsErr.message}`,
+            );
+          }
+        }
+
+        const linkedIn = await getLinkedIn();
+        postUrn = await linkedIn.publishPost(draft.content, {
+          imageBuffer,
+          imageMimeType,
+          imageUrl: shouldAttachImage && !imageBuffer ? draft.diagram_image_url || "" : "",
+          imageTitle: draft.article_title || "Infográfico Técnico",
+        });
+      } catch (err) {
+        console.error(`[Service] Falha ao publicar no LinkedIn (draft=${draft.draft_id}):`, err);
+        if (draft.status === DraftStatus.PUBLISHING) {
+          try {
+            await getRepo().updateStatus(draft.draft_id, DraftStatus.APPROVED);
+          } catch (revertErr) {
+            console.error("[Service] Falha ao reverter status para approved:", revertErr);
+          }
+        }
+        return {
+          statusCode: 502,
+          body: {
+            detail: "Falha ao publicar no LinkedIn. Verifique os logs do serviço.",
+          },
+        };
+      }
+    }
+
+    await getRepo().markPublished(draft.draft_id, postUrn);
+
+    const telegram = getTelegram();
+    if (telegram && config.telegramChatId && !config.dryRun) {
+      try {
+        await telegram.sendMessage(
+          `Post publicado no LinkedIn!\nID do rascunho: ${draft.draft_id}\nURN: ${postUrn}`,
+        );
+      } catch (err) {
+        console.warn("[Service] Post publicado, mas falhou notificação Telegram:", err.message);
+      }
+    }
+
+    return {
+      statusCode: 200,
+      body: {
+        ok: true,
+        draft_id: draft.draft_id,
+        status: DraftStatus.PUBLISHED,
+        linkedin_post_urn: postUrn,
+        already_published: false,
+      },
+    };
+  }
+
   async function processDecision(draftId, action) {
     const draft = await getRepo().getDraft(draftId);
     if (!draft) {
@@ -238,14 +369,21 @@ export function createApp({
 
     const hasMedia = Boolean(draft.diagram_gcs_object || draft.diagram_image_url);
     const isApprove = ["approve", "approve_media", "approve_text"].includes(action);
-    const newStatus = isApprove ? DraftStatus.APPROVED : DraftStatus.REJECTED;
+    const isSave = action === "save";
+    const newStatus = isApprove
+      ? DraftStatus.APPROVED
+      : isSave
+        ? DraftStatus.SAVED
+        : DraftStatus.REJECTED;
     const includeDiagram = action === "approve_text" ? false : hasMedia;
 
-    await getRepo().updateStatus(
-      draft.draft_id,
-      newStatus,
-      isApprove ? { include_diagram: includeDiagram } : {},
-    );
+    const extraFields = isApprove
+      ? { include_diagram: includeDiagram }
+      : isSave
+        ? { saved_at: new Date().toISOString(), callback_url: "" }
+        : {};
+
+    await getRepo().updateStatus(draft.draft_id, newStatus, extraFields);
 
     let awaitingOtherDrafts = false;
     if (!isApprove && typeof getRepo().hasPendingDraftsForRun === "function") {
@@ -260,18 +398,21 @@ export function createApp({
           run_id: draft.run_id,
         });
       } catch (err) {
-        console.error(`[Service] Falha ao disparar callback para ${draft.draft_id}:`, err);
-        try {
-          await getRepo().updateStatus(draft.draft_id, DraftStatus.PENDING, {
-            include_diagram: hasMedia,
-          });
-        } catch (revertErr) {
-          console.error(`[Service] Falha ao reverter status para pending (${draft.draft_id}):`, revertErr);
+        console.warn(`[Service] Callback do Cloud Workflows indisponível para ${draft.draft_id}: ${err.message}`);
+        if (isApprove) {
+          const directResult = await publishDraftById(draft.draft_id);
+          if (directResult.statusCode !== 200) {
+            return directResult;
+          }
+          return {
+            statusCode: 200,
+            body: {
+              ...directResult.body,
+              published_directly: true,
+              awaiting_other_drafts: false,
+            },
+          };
         }
-        return {
-          statusCode: 502,
-          body: { detail: "Falha ao notificar Cloud Workflows." },
-        };
       }
     }
 
@@ -332,7 +473,7 @@ export function createApp({
       const action = callbackData.slice(0, sepIdx);
       const draftId = callbackData.slice(sepIdx + 1);
       if (
-        !["approve", "approve_media", "approve_text", "reject"].includes(action) ||
+        !["approve", "approve_media", "approve_text", "save", "reject"].includes(action) ||
         !isValidDraftId(draftId)
       ) {
         return res.json({ ok: true, ignored: true });
@@ -347,15 +488,21 @@ export function createApp({
       if (telegram) {
         const feedback = result.body.already_processed
           ? "Rascunho já processado anteriormente."
-          : action === "approve_text"
-            ? "Aprovado! Publicando só texto no LinkedIn..."
-            : action === "approve_media"
-              ? "Aprovado! Publicando com infográfico no LinkedIn..."
-              : action === "approve"
-                ? "Aprovado! Publicando no LinkedIn..."
-                : result.body.awaiting_other_drafts
-                  ? "Rascunho rejeitado. Você ainda pode aprovar o outro rascunho!"
-                  : "Rascunho rejeitado. Execução encerrada.";
+          : result.body.published_directly
+            ? "Aprovado! Publicado diretamente no LinkedIn."
+            : action === "approve_text"
+              ? "Aprovado! Publicando só texto no LinkedIn..."
+              : action === "approve_media"
+                ? "Aprovado! Publicando com infográfico no LinkedIn..."
+                : action === "approve"
+                  ? "Aprovado! Publicando no LinkedIn..."
+                  : action === "save"
+                    ? result.body.awaiting_other_drafts
+                      ? "Rascunho guardado p/ depois. Você ainda pode aprovar o outro!"
+                      : "Rascunho guardado para o próximo ciclo!"
+                    : result.body.awaiting_other_drafts
+                      ? "Rascunho rejeitado. Você ainda pode aprovar o outro rascunho!"
+                      : "Rascunho rejeitado. Execução encerrada.";
 
         if (callbackQuery.id) {
           try {
@@ -387,9 +534,9 @@ export function createApp({
     const action = String(req.body?.action ?? req.query.action ?? "");
     const token = String(req.body?.token ?? req.query.token ?? "");
 
-    if (!["approve", "approve_media", "approve_text", "reject"].includes(action)) {
+    if (!["approve", "approve_media", "approve_text", "save", "reject"].includes(action)) {
       return res.status(400).json({
-        detail: "Ação inválida. Use 'approve', 'approve_media', 'approve_text' ou 'reject'.",
+        detail: "Ação inválida. Use 'approve', 'approve_media', 'approve_text', 'save' ou 'reject'.",
       });
     }
 
@@ -456,116 +603,8 @@ export function createApp({
         return res.status(400).json({ detail: "draft_id inválido ou ausente." });
       }
 
-      let draft;
-      if (typeof getRepo().claimForPublish === "function") {
-        const claim = await getRepo().claimForPublish(draftId);
-        if (claim.state === "not_found") {
-          return res.status(404).json({ detail: "Rascunho não encontrado." });
-        }
-        if (claim.state === "already_published") {
-          return res.json({
-            ok: true,
-            draft_id: claim.draft.draft_id,
-            status: DraftStatus.PUBLISHED,
-            linkedin_post_urn: claim.draft.linkedin_post_urn,
-            already_published: true,
-          });
-        }
-        if (claim.state === "conflict") {
-          return res.status(409).json({
-            detail: `Publicação bloqueada: rascunho está em status '${claim.draft.status}', esperado 'approved'.`,
-          });
-        }
-        draft = claim.draft;
-      } else {
-        draft = await getRepo().getDraft(draftId);
-        if (!draft) {
-          return res.status(404).json({ detail: "Rascunho não encontrado." });
-        }
-        if (draft.status === DraftStatus.PUBLISHED) {
-          return res.json({
-            ok: true,
-            draft_id: draft.draft_id,
-            status: DraftStatus.PUBLISHED,
-            linkedin_post_urn: draft.linkedin_post_urn,
-            already_published: true,
-          });
-        }
-        if (draft.status !== DraftStatus.APPROVED) {
-          return res.status(409).json({
-            detail: `Publicação bloqueada: rascunho está em status '${draft.status}', esperado 'approved'.`,
-          });
-        }
-      }
-
-      let postUrn;
-      if (config.dryRun) {
-        postUrn = `urn:li:share:dry-run-${draft.draft_id}`;
-      } else {
-        try {
-          let imageBuffer = null;
-          let imageMimeType = draft.diagram_mime_type || "image/png";
-          const shouldAttachImage = draft.include_diagram !== false;
-
-          if (
-            shouldAttachImage &&
-            draft.diagram_gcs_object &&
-            VALID_GCS_OBJECT_RE.test(draft.diagram_gcs_object) &&
-            getStorage()
-          ) {
-            try {
-              const downloaded = await getStorage().downloadObject(draft.diagram_gcs_object);
-              imageBuffer = downloaded.buffer;
-              imageMimeType = downloaded.contentType || imageMimeType;
-            } catch (gcsErr) {
-              console.warn(
-                `[Service] Falha ao baixar infográfico do GCS (${draft.diagram_gcs_object}): ${gcsErr.message}`,
-              );
-            }
-          }
-
-          const linkedIn = await getLinkedIn();
-          postUrn = await linkedIn.publishPost(draft.content, {
-            imageBuffer,
-            imageMimeType,
-            imageUrl: shouldAttachImage && !imageBuffer ? draft.diagram_image_url || "" : "",
-            imageTitle: draft.article_title || "Infográfico Técnico",
-          });
-        } catch (err) {
-          console.error(`[Service] Falha ao publicar no LinkedIn (draft=${draft.draft_id}):`, err);
-          if (draft.status === DraftStatus.PUBLISHING) {
-            try {
-              await getRepo().updateStatus(draft.draft_id, DraftStatus.APPROVED);
-            } catch (revertErr) {
-              console.error("[Service] Falha ao reverter status para approved:", revertErr);
-            }
-          }
-          return res.status(502).json({
-            detail: "Falha ao publicar no LinkedIn. Verifique os logs do serviço.",
-          });
-        }
-      }
-
-      await getRepo().markPublished(draft.draft_id, postUrn);
-
-      const telegram = getTelegram();
-      if (telegram && config.telegramChatId && !config.dryRun) {
-        try {
-          await telegram.sendMessage(
-            `Post publicado no LinkedIn!\nID do rascunho: ${draft.draft_id}\nURN: ${postUrn}`,
-          );
-        } catch (err) {
-          console.warn("[Service] Post publicado, mas falhou notificação Telegram:", err.message);
-        }
-      }
-
-      return res.json({
-        ok: true,
-        draft_id: draft.draft_id,
-        status: DraftStatus.PUBLISHED,
-        linkedin_post_urn: postUrn,
-        already_published: false,
-      });
+      const result = await publishDraftById(draftId);
+      return res.status(result.statusCode).json(result.body);
     }),
   );
 

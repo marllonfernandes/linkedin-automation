@@ -31,6 +31,14 @@ export function loadConfig(env = process.env) {
   const rawMaxItems = Number.parseInt(env.MAX_ITEMS_PER_FEED || "5", 10);
   const maxItemsPerFeed = Number.isNaN(rawMaxItems) ? 5 : Math.max(1, rawMaxItems);
 
+  const rawMaxSaved = Number.parseInt(env.MAX_SAVED_DRAFTS_PER_RUN || "1", 10);
+  const maxSavedDraftsPerRun = Number.isNaN(rawMaxSaved)
+    ? Math.min(1, maxDraftsPerRun)
+    : Math.max(0, Math.min(rawMaxSaved, maxDraftsPerRun));
+
+  const rawSavedTtlDays = Number.parseInt(env.SAVED_DRAFT_TTL_DAYS || "14", 10);
+  const savedDraftTtlDays = Number.isNaN(rawSavedTtlDays) ? 14 : Math.max(1, rawSavedTtlDays);
+
   return Object.freeze({
     port: Number.parseInt(env.PORT || "8080", 10) || 8080,
     gcpProjectId: (env.GCP_PROJECT_ID || "").trim(),
@@ -40,6 +48,8 @@ export function loadConfig(env = process.env) {
 
     rssFeeds: parseCsv(env.RSS_FEEDS, DEFAULT_RSS_FEEDS),
     maxDraftsPerRun,
+    maxSavedDraftsPerRun,
+    savedDraftTtlDays,
     maxItemsPerFeed,
 
     geminiApiKey: (env.GEMINI_API_KEY || "").trim(),

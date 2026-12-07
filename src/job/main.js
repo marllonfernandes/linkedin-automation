@@ -24,10 +24,83 @@ export async function runCurationJob({
     `[Job] Iniciando curadoria (runId=${runId}, maxDrafts=${config.maxDraftsPerRun})`,
   );
 
+  const createdDrafts = [];
+
+  const maxSaved = config.maxSavedDraftsPerRun ?? 1;
+  if (maxSaved > 0 && typeof repo.listSavedDrafts === "function") {
+    const savedDrafts = await repo.listSavedDrafts(10);
+    const ttlMs = (config.savedDraftTtlDays || 14) * 24 * 60 * 60 * 1000;
+
+    for (const savedDraft of savedDrafts) {
+      if (createdDrafts.length >= maxSaved || createdDrafts.length >= config.maxDraftsPerRun) {
+        break;
+      }
+
+      const savedTs = Date.parse(savedDraft.saved_at || savedDraft.created_at || "");
+      if (!Number.isNaN(savedTs) && Date.now() - savedTs > ttlMs) {
+        if (typeof repo.updateStatus === "function") {
+          await repo.updateStatus(savedDraft.draft_id, DraftStatus.EXPIRED);
+          console.log(`[Job] Rascunho salvo ${savedDraft.draft_id} expirado por TTL.`);
+        }
+        continue;
+      }
+
+      const approvalToken = crypto.randomBytes(24).toString("base64url");
+      await repo.requeueSavedDraft(savedDraft.draft_id, {
+        runId,
+        callbackUrl: config.callbackUrl,
+        approvalToken,
+      });
+
+      const requeuedDraft = {
+        ...savedDraft,
+        status: DraftStatus.PENDING,
+        run_id: runId,
+        callback_url: config.callbackUrl,
+        approval_token: approvalToken,
+        requeued_at: new Date().toISOString(),
+      };
+
+      if (!config.dryRun && telegramClient) {
+        let imageAsset = null;
+        if (
+          requeuedDraft.diagram_gcs_object &&
+          storageClient?.isConfigured &&
+          typeof storageClient.downloadObject === "function"
+        ) {
+          try {
+            const downloaded = await storageClient.downloadObject(requeuedDraft.diagram_gcs_object);
+            if (downloaded?.buffer) {
+              imageAsset = {
+                buffer: downloaded.buffer,
+                mimeType: downloaded.contentType || requeuedDraft.diagram_mime_type || "image/png",
+              };
+            }
+          } catch (err) {
+            console.warn(
+              `[Job] Falha ao baixar infográfico salvo (${requeuedDraft.diagram_gcs_object}): ${err.message}`,
+            );
+          }
+        }
+
+        const messageId = await telegramClient.sendDraftForApproval(
+          requeuedDraft,
+          config.approvalServiceUrl,
+          imageAsset,
+        );
+        requeuedDraft.telegram_message_id = messageId;
+        await repo.updateTelegramMessageId(requeuedDraft.draft_id, messageId);
+        console.log(`[Job] Rascunho salvo ${requeuedDraft.draft_id} reenviado ao Telegram (msg=${messageId})`);
+      } else {
+        console.log(`[Job] DRY_RUN ativo: rascunho salvo ${requeuedDraft.draft_id} reativado.`);
+      }
+
+      createdDrafts.push(requeuedDraft);
+    }
+  }
+
   const articles = await rssReader.fetchArticles(config.rssFeeds, config.maxItemsPerFeed);
   console.log(`[Job] Artigos coletados dos feeds RSS: ${articles.length}`);
-
-  const createdDrafts = [];
 
   for (const article of articles) {
     if (createdDrafts.length >= config.maxDraftsPerRun) {

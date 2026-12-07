@@ -100,6 +100,45 @@ export class FirestoreRepository {
   }
 
   /**
+   * Lista rascunhos salvos para publicação futura em ordem FIFO (saved_at/created_at).
+   */
+  async listSavedDrafts(limit = 10) {
+    const snapshot = await this.client
+      .collection(FirestoreRepository.DRAFTS_COLLECTION)
+      .where("status", "==", DraftStatus.SAVED)
+      .get();
+
+    const drafts = snapshot.docs
+      .map((doc) => doc.data())
+      .filter(Boolean)
+      .sort((a, b) => {
+        const tsA = Date.parse(a.saved_at || a.created_at || "") || 0;
+        const tsB = Date.parse(b.saved_at || b.created_at || "") || 0;
+        return tsA - tsB;
+      });
+
+    return limit > 0 ? drafts.slice(0, limit) : drafts;
+  }
+
+  /**
+   * Reativa um rascunho salvo para a execução atual do Cloud Workflows.
+   */
+  async requeueSavedDraft(draftId, { runId, callbackUrl = "", approvalToken = "" }) {
+    const now = new Date().toISOString();
+    const docRef = this.client
+      .collection(FirestoreRepository.DRAFTS_COLLECTION)
+      .doc(draftId);
+    await docRef.update({
+      status: DraftStatus.PENDING,
+      run_id: runId,
+      callback_url: callbackUrl,
+      approval_token: approvalToken,
+      requeued_at: now,
+      updated_at: now,
+    });
+  }
+
+  /**
    * Transição atômica `approved` -> `publishing` via transação Firestore.
    * Evita publicação duplicada no LinkedIn em caso de retries concorrentes.
    */

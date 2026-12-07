@@ -37,6 +37,13 @@ class FakeFirestoreClient {
           store.delete(docId);
         },
       }),
+      where: (field, _op, value) => ({
+        get: async () => ({
+          docs: [...store.values()]
+            .filter((item) => item?.[field] === value)
+            .map((item) => ({ data: () => ({ ...item }) })),
+        }),
+      }),
     };
   }
 }
@@ -84,4 +91,50 @@ test("saveDraft, updateStatus e markPublished persistem ciclo de vida completo",
   const published = await repo.getDraft("draft-123");
   assert.equal(published.status, DraftStatus.PUBLISHED);
   assert.equal(published.linkedin_post_urn, "urn:li:share:999");
+});
+
+test("listSavedDrafts retorna fila em ordem FIFO e requeueSavedDraft reativa para nova execução", async () => {
+  const repo = new FirestoreRepository({ client: new FakeFirestoreClient() });
+
+  const d1 = createDraftRecord({
+    draftId: "d-old",
+    runId: "run-1",
+    articleTitle: "Mais antigo",
+    articleUrl: "https://example.com/old",
+    content: "Conteúdo 1",
+    status: DraftStatus.SAVED,
+  });
+  d1.saved_at = "2026-12-01T10:00:00.000Z";
+
+  const d2 = createDraftRecord({
+    draftId: "d-new",
+    runId: "run-1",
+    articleTitle: "Mais recente",
+    articleUrl: "https://example.com/new",
+    content: "Conteúdo 2",
+    status: DraftStatus.SAVED,
+  });
+  d2.saved_at = "2026-12-02T10:00:00.000Z";
+
+  await repo.saveDraft(d2);
+  await repo.saveDraft(d1);
+
+  const saved = await repo.listSavedDrafts(10);
+  assert.deepEqual(
+    saved.map((d) => d.draft_id),
+    ["d-old", "d-new"],
+  );
+
+  await repo.requeueSavedDraft("d-old", {
+    runId: "run-2",
+    callbackUrl: "https://workflows.callback/2",
+    approvalToken: "tok-2",
+  });
+
+  const requeued = await repo.getDraft("d-old");
+  assert.equal(requeued.status, DraftStatus.PENDING);
+  assert.equal(requeued.run_id, "run-2");
+  assert.equal(requeued.callback_url, "https://workflows.callback/2");
+  assert.equal(requeued.approval_token, "tok-2");
+  assert.ok(requeued.requeued_at);
 });

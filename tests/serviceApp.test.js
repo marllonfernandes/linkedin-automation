@@ -485,3 +485,133 @@ test("múltiplas falhas de autenticação disparam alerta único no Telegram (co
     assert.match(alerts[0], /Alerta de Segurança/);
   });
 });
+
+test("POST /webhook/telegram com ação save guarda rascunho para depois sem encerrar workflow pendente", async () => {
+  const d1 = makeDraft(DraftStatus.PENDING);
+  const d2 = createDraftRecord({
+    draftId: "d2",
+    runId: "run-1",
+    articleTitle: "Segundo Artigo",
+    articleUrl: "https://example.com/2",
+    content: "Conteúdo 2.",
+    status: DraftStatus.PENDING,
+    callbackUrl: "https://workflows.callback/1",
+    approvalToken: "tok-2",
+  });
+  const repo = new FakeRepo([d1, d2]);
+  const callbacks = [];
+  const answered = [];
+
+  const app = createApp({
+    config: loadConfig({ TELEGRAM_CHAT_ID: "999", TELEGRAM_WEBHOOK_SECRET: "sec" }),
+    repo,
+    telegramClient: {
+      answerCallbackQuery: async (id, text) => answered.push({ id, text }),
+      clearInlineButtons: async () => {},
+    },
+    workflowsClient: {
+      sendCallback: async (url, payload) => callbacks.push({ url, payload }),
+    },
+  });
+
+  await withServer(app, async (baseUrl) => {
+    const res1 = await fetch(`${baseUrl}/webhook/telegram`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": "sec",
+      },
+      body: JSON.stringify({
+        callback_query: {
+          id: "cb-save-1",
+          data: "save:d1",
+          message: { message_id: 10, chat: { id: 999 } },
+        },
+      }),
+    });
+
+    assert.equal(res1.status, 200);
+    const body1 = await res1.json();
+    assert.equal(body1.status, DraftStatus.SAVED);
+    assert.equal(body1.awaiting_other_drafts, true);
+    assert.equal(callbacks.length, 0);
+    assert.equal((await repo.getDraft("d1")).status, DraftStatus.SAVED);
+    assert.ok((await repo.getDraft("d1")).saved_at);
+    assert.match(answered[0].text, /guardado/i);
+
+    const res2 = await fetch(`${baseUrl}/webhook/telegram`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": "sec",
+      },
+      body: JSON.stringify({
+        callback_query: {
+          id: "cb-save-2",
+          data: "save:d2",
+          message: { message_id: 11, chat: { id: 999 } },
+        },
+      }),
+    });
+
+    assert.equal(res2.status, 200);
+    const body2 = await res2.json();
+    assert.equal(body2.status, DraftStatus.SAVED);
+    assert.equal(body2.awaiting_other_drafts, false);
+    assert.equal(callbacks.length, 1);
+    assert.equal(callbacks[0].payload.decision, DraftStatus.SAVED);
+  });
+});
+
+test("POST /webhook/telegram faz fallback para publicação direta quando callback do workflow já expirou", async () => {
+  const repo = new FakeRepo([makeDraft(DraftStatus.PENDING)]);
+  const publishedPosts = [];
+  const answered = [];
+
+  const app = createApp({
+    config: loadConfig({ TELEGRAM_CHAT_ID: "999", TELEGRAM_WEBHOOK_SECRET: "sec" }),
+    repo,
+    telegramClient: {
+      answerCallbackQuery: async (id, text) => answered.push({ id, text }),
+      clearInlineButtons: async () => {},
+      sendMessage: async () => 1,
+    },
+    workflowsClient: {
+      sendCallback: async () => {
+        throw new Error("Workflow execution already finished");
+      },
+    },
+    linkedinClient: {
+      publishPost: async (text) => {
+        publishedPosts.push(text);
+        return "urn:li:share:direct-123";
+      },
+    },
+  });
+
+  await withServer(app, async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/webhook/telegram`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": "sec",
+      },
+      body: JSON.stringify({
+        callback_query: {
+          id: "cb-late",
+          data: "approve:d1",
+          message: { message_id: 20, chat: { id: 999 } },
+        },
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.status, DraftStatus.PUBLISHED);
+    assert.equal(body.published_directly, true);
+    assert.equal(body.linkedin_post_urn, "urn:li:share:direct-123");
+    assert.equal(publishedPosts.length, 1);
+    assert.equal((await repo.getDraft("d1")).status, DraftStatus.PUBLISHED);
+    assert.match(answered[0].text, /diretamente/i);
+  });
+});

@@ -7,6 +7,8 @@ export const DraftStatus = Object.freeze({
   PUBLISHING: "publishing",
   PUBLISHED: "published",
   REJECTED: "rejected",
+  SAVED: "saved",
+  EXPIRED: "expired",
 });
 
 /**
